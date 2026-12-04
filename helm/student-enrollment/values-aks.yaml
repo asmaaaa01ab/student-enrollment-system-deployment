@@ -1,10 +1,13 @@
-# AKS : images du registre ACR (envoyées par Asma en 0.1.x)
+# PRÉPARÉ POUR AKS, NON TESTÉ.
+# Le cluster AKS n'a pas pu être créé avec l'abonnement Azure for Students (voir docs/08-aks.md).
+# Le déploiement final du projet est fait sur Minikube avec values-minikube.yaml.
+# Si un cluster AKS devient disponible : activer l'Ingress géré (az aks create --enable-app-routing)
+# et vérifier le montage du disque MySQL (un disque Azure contient un dossier lost+found).
 global:
-  # À remplacer par le nom du registre donné par Asma
-  imageRegistry: "REGISTRE.azurecr.io"
+  imageRegistry: "acrstudentenroll4271.azurecr.io"
   imageTag: "0.1.0"
   imagePullPolicy: IfNotPresent
-
 # Vide : le navigateur appelle la même adresse que le site (l'IP publique de l'Ingress).
-# Ne PAS laisser http://127.0.0.1 sur AKS.
 gatewayUrl: ""
+ingress:
+  className: webapprouting.kubernetes.azure.com
