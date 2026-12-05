@@ -1,0 +1,141 @@
+# Pipeline CD : quand on crée un tag de version (ex. v0.1.0), GitHub
+#   1. construit les 6 images Docker du chart Helm,
+#   2. les publie sur GitHub Container Registry (ghcr.io),
+#   3. déploie sur AKS avec Helm (seulement si la variable DEPLOY_AKS vaut "true").
+name: CD - Publier et déployer
+
+on:
+  push:
+    tags: ["v*.*.*"]          # ex. v0.1.0, v0.1.1
+  workflow_dispatch:          # lancement manuel depuis l'onglet Actions
+    inputs:
+      version:
+        description: "Version des images, ex. 0.1.1"
+        required: true
+
+permissions:
+  contents: read              # par défaut, le robot peut seulement LIRE le dépôt
+
+jobs:
+  # ---------- Travail 1 : calculer la version et l'adresse du registre ----------
+  prepare:
+    name: Préparer la version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      registry: ${{ steps.v.outputs.registry }}
+    steps:
+      - name: Calculer la version et le registre
+        id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VERSION="${INPUT_VERSION:-$GITHUB_REF_NAME}"       # lancement manuel, sinon nom du tag
+          echo "version=${VERSION#v}" >> "$GITHUB_OUTPUT"    # v0.1.0 devient 0.1.0
+          echo "registry=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"   # en minuscules
+
+  # ---------- Travail 2 : construire et publier chaque image ----------
+  publish:
+    name: Publier ${{ matrix.service }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write         # droit d'écrire dans ghcr.io
+    strategy:
+      fail-fast: false        # si une image échoue, les autres continuent
+      max-parallel: 3         # moins de demandes simultanées à Maven Central
+      matrix:
+        service:              # les 6 services déployés par le chart Helm
+          - api-gateway
+          - auth-service
+          - student-service
+          - course-service
+          - enrollment-service
+          - frontend-service
+    env:
+      IMAGE: ${{ needs.prepare.outputs.registry }}/student-enrollment/${{ matrix.service }}:${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v6
+
+      - name: Préparer Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Se connecter à ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Construire et publier l'image (1re tentative)
+        id: build1
+        continue-on-error: true
+        uses: docker/build-push-action@v7
+        with:
+          context: services/${{ matrix.service }}
+          push: true
+          tags: ${{ env.IMAGE }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+      - name: Attendre 60 secondes avant de réessayer
+        if: steps.build1.outcome == 'failure'
+        run: sleep 60
+
+      - name: Construire et publier l'image (2e tentative)
+        if: steps.build1.outcome == 'failure'
+        uses: docker/build-push-action@v7
+        with:
+          context: services/${{ matrix.service }}
+          push: true
+          tags: ${{ env.IMAGE }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+  # ---------- Travail 3 : déployer sur AKS avec Helm (désactivé par défaut) ----------
+  deploy-aks:
+    name: Déployer sur AKS
+    needs: [prepare, publish]
+    if: ${{ vars.DEPLOY_AKS == 'true' }}     # ignoré tant que cette variable n'existe pas
+    runs-on: ubuntu-latest
+    environment: production                  # permet d'exiger une validation manuelle
+    permissions:
+      contents: read
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v6
+
+      - name: Se connecter à Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Se connecter au cluster AKS
+        uses: azure/aks-set-context@v4
+        with:
+          resource-group: ${{ vars.AZURE_RESOURCE_GROUP }}
+          cluster-name: ${{ vars.AKS_CLUSTER_NAME }}
+
+      - name: Installer Helm
+        uses: azure/setup-helm@v4
+
+      - name: Déployer avec Helm
+        env:
+          REGISTRY: ${{ needs.prepare.outputs.registry }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          helm upgrade --install student-enrollment helm/student-enrollment \
+            -n student-enrollment --create-namespace \
+            -f helm/student-enrollment/values-aks.yaml \
+            --set global.imageRegistry="$REGISTRY" \
+            --set global.imageTag="$VERSION" \
+            --set-string secrets.dbPassword="$DB_PASSWORD" \
+            --set-string secrets.jwtSecret="$JWT_SECRET" \
+            --wait --timeout 10m
+
+      - name: Afficher l'état du déploiement
+        run: |
+          kubectl get pods -n student-enrollment
+          kubectl get ingress -n student-enrollment
